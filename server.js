@@ -1,13 +1,13 @@
 import http from "node:http";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
+import { closeDatabase, initializeDatabase, selectRecentTrainingPlans } from "./src/database.js";
+import { writeTrainingData } from "./src/training-plan-service.js";
 
 const port = Number(process.env.PORT || 3000);
 const appId = process.env.FEISHU_APP_ID;
 const appSecret = process.env.FEISHU_APP_SECRET;
 const syncSecret = process.env.APP_SYNC_SECRET;
-const planStorePath = process.env.PLAN_STORE_PATH || "/data/latest-plan.json";
+const maximumBodyBytes = Number(process.env.MAX_REQUEST_BODY_BYTES || 2 * 1024 * 1024);
 
 if (!appId || !appSecret) {
   console.error("Missing FEISHU_APP_ID or FEISHU_APP_SECRET");
@@ -19,58 +19,115 @@ function sendJSON(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function loadLatestPlan() {
+function isAuthorized(request) {
+  return Boolean(syncSecret) && request.headers["x-motionnote-key"] === syncSecret;
+}
+
+async function readJSONBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > maximumBodyBytes) {
+      const error = new Error("request body too large");
+      error.statusCode = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
   try {
-    return JSON.parse(await readFile(planStorePath, "utf8"));
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    const error = new Error("invalid JSON body");
+    error.statusCode = 400;
     throw error;
   }
 }
 
-async function saveLatestPlan(plan) {
-  await mkdir(dirname(planStorePath), { recursive: true });
-  const temporaryPath = `${planStorePath}.tmp`;
-  await writeFile(temporaryPath, JSON.stringify(plan, null, 2), "utf8");
-  await rename(temporaryPath, planStorePath);
+function extractDocumentReference(text) {
+  if (typeof text !== "string") return null;
+  const match = text.match(/(?:docx|docs|wiki)\/([A-Za-z0-9_-]+)/i);
+  if (!match) return null;
+  const urlMatch = text.match(/https?:\/\/[^\s<>"']+/i);
+  const sourceURL = (urlMatch?.[0] || text.trim()).replace(/[),，。；;]+$/, "");
+  return { type: match[0].split("/")[0].toLowerCase(), token: match[1], sourceURL };
 }
 
-// Railway probes this endpoint. The Feishu event channel itself uses a persistent
-// outbound WebSocket, so no public webhook URL is required for receiving events.
-const server = http.createServer(async (request, response) => {
+async function handleRequest(request, response) {
   const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
   if (request.method === "GET" && url.pathname === "/health") {
-    sendJSON(response, 200, { ok: true, service: "motion-note-feishu" });
+    sendJSON(response, 200, { ok: true, service: "motion-note-feishu", storage: "mysql" });
+    return;
+  }
+
+  if (["/api/latest-plan", "/api/recent-plans", "/api/write-data"].includes(url.pathname) && !isAuthorized(request)) {
+    sendJSON(response, 401, { error: "unauthorized" });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/write-data") {
+    try {
+      const body = await readJSONBody(request);
+      const reference = extractDocumentReference(body.source_url);
+      const plan = await writeTrainingData({
+        rawContent: body.raw_content,
+        sourceURL: body.source_url,
+        documentType: body.document_type || reference?.type || null,
+        documentToken: body.document_token || reference?.token || null,
+      });
+      sendJSON(response, 201, { plan });
+    } catch (error) {
+      if (error instanceof TypeError || error.statusCode) {
+        sendJSON(response, error.statusCode || 400, { error: "invalid_request", message: error.message });
+      } else {
+        console.error("Motion Note failed to write training data", error);
+        sendJSON(response, 500, { error: "database_write_failed" });
+      }
+    }
     return;
   }
 
   if (request.method === "GET" && url.pathname === "/api/latest-plan") {
-    if (!syncSecret || request.headers["x-motionnote-key"] !== syncSecret) {
-      sendJSON(response, 401, { error: "unauthorized" });
+    try {
+      const [plan = null] = await selectRecentTrainingPlans(1);
+      sendJSON(response, 200, { plan });
+    } catch (error) {
+      console.error("Motion Note failed to load the latest plan", error);
+      sendJSON(response, 500, { error: "database_read_failed" });
+    }
+    return;
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/recent-plans") {
+    const rawLimit = url.searchParams.get("limit") || "10";
+    if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 100) {
+      sendJSON(response, 400, { error: "invalid_limit", message: "limit must be an integer between 1 and 100" });
       return;
     }
     try {
-      sendJSON(response, 200, { plan: await loadLatestPlan() });
+      const plans = await selectRecentTrainingPlans(Number(rawLimit));
+      sendJSON(response, 200, { plans, count: plans.length });
     } catch (error) {
-      console.error("Motion Note failed to load plan", error);
-      sendJSON(response, 500, { error: "plan_store_unavailable" });
+      console.error("Motion Note failed to load recent plans", error);
+      sendJSON(response, 500, { error: "database_read_failed" });
     }
     return;
   }
 
   sendJSON(response, 404, { error: "not_found" });
-});
+}
 
-server.listen(port, () => console.log(`Motion Note listener running on :${port}`));
+const server = http.createServer((request, response) => {
+  handleRequest(request, response).catch((error) => {
+    console.error("Unhandled HTTP request error", error);
+    if (!response.headersSent) sendJSON(response, 500, { error: "internal_server_error" });
+    else response.end();
+  });
+});
 
 const baseConfig = { appId, appSecret };
 const client = new Lark.Client(baseConfig);
-
-function extractDocumentReference(text) {
-  if (typeof text !== "string") return null;
-  const match = text.match(/(?:docx|docs|wiki)\/([A-Za-z0-9_-]+)/i);
-  return match ? { type: match[0].split("/")[0].toLowerCase(), token: match[1], sourceURL: text.trim() } : null;
-}
 
 async function getTenantAccessToken() {
   const response = await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
@@ -111,10 +168,6 @@ async function readDocument(documentId) {
   return String(result.data?.content || "").trim();
 }
 
-function titleFrom(content) {
-  return content.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 80) || "飞书训练计划";
-}
-
 function compactSummary(content) {
   const normalized = content.replace(/[#*_>`]/g, "").replace(/\n{3,}/g, "\n\n").trim();
   return normalized.length > 900 ? `${normalized.slice(0, 900)}…` : normalized;
@@ -131,32 +184,53 @@ const dispatcher = new Lark.EventDispatcher({}).register({
   "im.message.receive_v1": async (data) => {
     const message = data?.message;
     if (!message) return;
-    const rawContent = message.content || "{}";
-    const text = message.message_type === "text" ? (JSON.parse(rawContent).text || "") : rawContent;
-    const reference = extractDocumentReference(text);
-    if (!reference) {
-      await reply(message.message_id, "请把私教课飞书文档链接直接发给我，我会读取原计划并同步到 Motion Note。 ");
-      return;
-    }
-
-    await reply(message.message_id, "已识别到训练文档，正在读取原计划…");
     try {
+      const rawMessage = message.content || "{}";
+      const text = message.message_type === "text" ? (JSON.parse(rawMessage).text || "") : rawMessage;
+      const reference = extractDocumentReference(text);
+      if (!reference) {
+        await reply(message.message_id, "请把私教课飞书文档链接直接发给我，我会读取原计划并同步到 Motion Note。 ");
+        return;
+      }
+
+      await reply(message.message_id, "已识别到训练文档，正在读取并分析训练项目…");
       const documentId = await resolveDocumentId(reference);
       const rawContent = await readDocument(documentId);
-      const plan = {
-        title: titleFrom(rawContent),
-        raw_content: rawContent,
-        source_url: reference.sourceURL,
-        imported_at: new Date().toISOString(),
-      };
-      await saveLatestPlan(plan);
-      await reply(message.message_id, `训练计划已读取并同步。App 里点“同步最新私教课”即可导入原文。\n\n${compactSummary(rawContent)}`);
+      const plan = await writeTrainingData({
+        rawContent,
+        sourceURL: reference.sourceURL,
+        documentType: reference.type,
+        documentToken: reference.token,
+      });
+      await reply(
+        message.message_id,
+        `训练计划已分析并写入数据库，共识别 ${plan.items.length} 个项目。App 里点“同步最新私教课”即可导入。\n\n${compactSummary(rawContent)}`,
+      );
     } catch (error) {
       console.error("Motion Note document import failed", error);
-      await reply(message.message_id, "我识别到了文档链接，但暂时无法读取或保存正文。请确认文档已分享给 Motion Note 机器人，并检查文档与知识库查看权限。");
+      await reply(message.message_id, "我识别到了文档链接，但暂时无法读取、分析或写入数据库。请检查文档权限和 MySQL 配置。 ");
     }
   },
 });
 
 const wsClient = new Lark.WSClient({ ...baseConfig, loggerLevel: Lark.LoggerLevel.info });
-wsClient.start({ eventDispatcher: dispatcher });
+
+async function shutdown(signal) {
+  console.log(`Received ${signal}; shutting down`);
+  server.close();
+  await closeDatabase();
+  process.exit(0);
+}
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));
+
+try {
+  await initializeDatabase();
+  server.listen(port, () => console.log(`Motion Note listener running on :${port} with MySQL storage`));
+  wsClient.start({ eventDispatcher: dispatcher });
+} catch (error) {
+  console.error("Motion Note failed to start", error);
+  await closeDatabase();
+  process.exit(1);
+}

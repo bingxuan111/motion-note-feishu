@@ -4,9 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test",
+    "db:check": "node scripts/check-database.js",
+    "http:check": "node scripts/check-http.js"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.36.0"
+    "@larksuiteoapi/node-sdk": "^1.36.0",
+    "mysql2": "^3.24.3"
   }
 }

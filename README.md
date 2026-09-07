@@ -1,25 +1,77 @@
-# Motion Note · Feishu OAuth
+# Motion Note · Feishu Import Service
 
-个人使用的飞书 OAuth 回调服务。飞书 App Secret 只保存为 Vercel 环境变量，永远不进入 iPhone App 或 Git。
+通过飞书长连接接收机器人消息，读取飞书文档，解析训练计划并保存到 MySQL。iOS App 可读取最近一次或最近 N 次训练数据。
 
-## Vercel 环境变量
+## 环境变量
 
-为 Production、Preview、Development 都添加：
+复制 `.env.example` 为 `.env.local`，填写：
 
-- `FEISHU_APP_ID`：飞书应用 App ID
-- `FEISHU_APP_SECRET`：飞书应用 App Secret（Sensitive）
-- `OAUTH_STATE_SECRET`：随机 32 字节以上字符串（Sensitive）
-- `PUBLIC_BASE_URL`：Vercel 生产地址，例如 `https://motion-note-feishu.vercel.app`
+- `FEISHU_APP_ID`、`FEISHU_APP_SECRET`：飞书企业自建应用凭证。
+- `APP_SYNC_SECRET`：App 调用接口时放在 `x-motionnote-key` 请求头中的共享密钥。
+- `MYSQL_URL`：MySQL 连接地址，如 `mysql://user:password@127.0.0.1:3306/motionNote`。
 
-飞书开放平台重定向 URL 为：`https://你的域名/api/feishu/callback`。
+Railway 使用相同名称的 Variables。服务启动时会自动执行 `database/schema.sql`，创建缺少的数据表。
 
-当前版本只验证 OAuth 授权并回跳 Motion Note。后续版本会增加加密的令牌持久化和飞书文档读取。
+## 本地运行
 
-## 机器人事件回调
+```bash
+npm install
+node --env-file=.env.local server.js
+```
 
-飞书「事件与回调」的 Webhook 请求地址为：
+测试：
 
-`https://你的域名/api/feishu/events`
+```bash
+npm test
+node --env-file=.env.local scripts/check-database.js
+node --env-file=.env.local scripts/check-http.js
+```
 
-订阅事件：`im.message.receive_v1`（接收消息）。当前接口已支持 URL 验证与消息确认；自动读取文档会在加密令牌和训练记录存储配置完成后启用。
-Webhook deployment enabled.
+数据库检查会写入一条测试数据、验证三张表的关系查询，再自动删除该测试数据。
+
+## 接口
+
+除健康检查外，以下接口都必须携带：
+
+```http
+x-motionnote-key: <APP_SYNC_SECRET>
+```
+
+### `POST /api/write-data`
+
+分析训练文档并通过事务写入 MySQL。飞书 WebSocket 导入与该接口复用相同的分析和写入服务。
+
+```json
+{
+  "raw_content": "训练文档正文",
+  "source_url": "https://example.feishu.cn/wiki/xxxx",
+  "document_type": "wiki",
+  "document_token": "xxxx"
+}
+```
+
+`document_type` 和 `document_token` 可省略，飞书 URL 能识别时会自动提取。成功返回 HTTP 201。
+
+### `GET /api/latest-plan`
+
+从 MySQL 查询最新一条计划，返回 `{ "plan": null }` 或 `{ "plan": { ... } }`。URL 保持不变，以兼容现有 App；不再读取 `latest-plan.json`。
+
+### `GET /api/recent-plans?limit=N`
+
+按导入时间倒序查询最近 N 条计划。`limit` 必须是 1–100 的整数，默认值为 10。
+
+### `GET /health`
+
+Railway 健康检查，不需要鉴权。
+
+## 数据库表
+
+- `training_plans`：计划主表，保存自动生成的 `item_id`、训练日期、标题、总时长、原文和导入时间。
+- `source_documents`：文档来源表，保存 URL、文档类型和 Token，通过 `item_id` 关联主表。
+- `training_items`：项目明细表，保存项目类别、时间/时长、名称、组数、每组次数、组间休息、训练重量和要点，通过 `item_id` 关联主表。
+
+建表定义见 `database/schema.sql`。删除主表记录时，来源和项目明细通过外键级联删除。
+
+## 飞书配置
+
+在飞书开放平台启用机器人，选择“使用长连接接收事件/回调”，订阅 `im.message.receive_v1`，并给应用开通消息回复、文档和知识库读取权限。飞书文档也必须对机器人或应用可见。
