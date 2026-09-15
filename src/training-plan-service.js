@@ -19,6 +19,16 @@ export async function writeTrainingData({ rawContent, sourceURL, documentType = 
     document_token: documentToken,
     imported_at: new Date().toISOString(),
   };
-  await insertTrainingPlan(plan);
-  return plan;
+  const ids = await insertTrainingPlan(plan);
+  return {
+    ...plan,
+    pre_workout_content_ids: ids.preWorkoutContentIds,
+    post_workout_stretch_content_ids: ids.postWorkoutContentIds,
+    pre_workout: plan.pre_workout.map((item, index) => ({ ...item, content_id: ids.preWorkoutContentIds[index] })),
+    post_workout_stretches: plan.post_workout_stretches.map((item, index) => ({
+      ...item,
+      content_id: ids.postWorkoutContentIds[index],
+    })),
+    protective_gear: plan.protective_gear.map((gear, index) => ({ ...gear, gear_id: ids.protectiveGearIds[index] })),
+  };
 }

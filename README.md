@@ -66,11 +66,14 @@ Railway 健康检查，不需要鉴权。
 
 ## 数据库表
 
-- `training_plans`：计划主表，保存自动生成的 `item_id`、训练日期、标题、总时长、原文和导入时间。
+- `training_plans`：计划主表，保存自动生成的 `item_id`、训练日期、标题、总时长、运动前内容 ID 集合、运动后拉伸内容 ID 集合、原文和导入时间。
 - `source_documents`：文档来源表，保存 URL、文档类型和 Token，通过 `item_id` 关联主表。
-- `training_items`：项目明细表，保存项目类别、时间/时长、名称、组数、每组次数、组间休息、训练重量和要点，通过 `item_id` 关联主表。
+- `training_items`：主训练项目明细表，保存项目类别、时间/时长、名称、组数、每组次数、组间休息、训练重量、做前准备、动作轨迹和要点。
+- `pre_workout_items`：整个计划的运动前准备内容，每条内容有独立 ID。
+- `post_workout_stretch_items`：整个计划结束后的拉伸内容，每条内容有独立 ID。
+- `protective_gear_items`：护具内容，每个护具单独保存使用方式和注意事项。
 
-建表定义见 `database/schema.sql`。删除主表记录时，来源和项目明细通过外键级联删除。
+各表通过 `item_id` 关联。建表定义见 `database/schema.sql`；服务启动会给旧表自动补列。删除主表记录时，所有关联内容通过外键级联删除。
 
 ## 飞书配置
 

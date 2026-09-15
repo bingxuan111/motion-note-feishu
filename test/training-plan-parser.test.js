@@ -7,6 +7,28 @@ const structuredSample = `
 
 臀腿专项训练记录 · 2026-08-08 私教课
 
+训练动作要点
+1. 直腿硬拉
+站位与准备
+两脚与肩同宽，杠铃置于两脚中间
+动作轨迹
+杠铃沿大腿上下移动，全程过膝盖
+2. 负重臀桥
+设置
+负重杆卡在胯部，两脚打开至 1.5 倍肩宽
+发力
+顶胯瞬间靠臀大肌收缩主导
+
+护具使用
+助力带
+掌心覆盖助力带后由内向外转一圈勒紧
+适配硬拉等拉类动作
+训练腰带
+训练前完全勒紧，通过外力限制腰椎过度弯曲
+训练结束后立即松开，避免影响呼吸
+
+训练核心原则
+
 周中复习计划 · 1小时臀腿训练
 目标：复习巩固私教课动作
 总时长：约 60 分钟
@@ -60,11 +82,18 @@ test("parses the supplied Feishu training-plan structure", () => {
   assert.equal(result.time, "2026-08-08");
   assert.equal(result.title, "周中复习计划 · 1小时臀腿训练");
   assert.equal(result.duration_minutes, 60);
-  assert.deepEqual(result.items.map((item) => item.name), ["动态拉伸", "空手深蹲", "直腿硬拉", "负重臀桥", "臀部拉伸"]);
-  assert.equal(result.items[2].sets, 4);
-  assert.equal(result.items[2].repetitions_per_set, "8-12 次/组");
-  assert.equal(result.items[2].rest_seconds, 90);
-  assert.equal(result.items[3].training_weight, "40kg 起步");
+  assert.deepEqual(result.pre_workout.map((item) => item.name), ["动态拉伸", "空手深蹲"]);
+  assert.deepEqual(result.items.map((item) => item.name), ["直腿硬拉", "负重臀桥"]);
+  assert.deepEqual(result.post_workout_stretches.map((item) => item.name), ["臀部拉伸"]);
+  assert.equal(result.items[0].sets, 4);
+  assert.equal(result.items[0].repetitions_per_set, "8-12 次/组");
+  assert.equal(result.items[0].rest_seconds, 90);
+  assert.equal(result.items[0].preparation, "两脚与肩同宽，杠铃置于两脚中间");
+  assert.equal(result.items[0].movement_trajectory, "杠铃沿大腿上下移动，全程过膝盖");
+  assert.equal(result.items[1].training_weight, "40kg 起步");
+  assert.equal(result.protective_gear.length, 2);
+  assert.equal(result.protective_gear[0].name, "助力带");
+  assert.match(result.protective_gear[1].precautions, /立即松开/);
 });
 
 test("parses a compact list when the document has no structured sections", () => {
@@ -74,4 +103,7 @@ test("parses a compact list when the document has no structured sections", () =>
   assert.equal(result.items[0].sets, 3);
   assert.equal(result.items[0].rest_seconds, 60);
   assert.equal(result.items[1].training_weight, "40kg");
+  assert.deepEqual(result.pre_workout, []);
+  assert.deepEqual(result.post_workout_stretches, []);
+  assert.deepEqual(result.protective_gear, []);
 });

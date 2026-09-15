@@ -94,6 +94,8 @@ function parseExerciseItems(lines) {
       repetitions_per_set: repetitions,
       rest_seconds: secondsFrom(rest),
       training_weight: weight,
+      preparation: null,
+      movement_trajectory: null,
       notes: labeledValue(segment, "要点"),
     };
   });
@@ -135,6 +137,8 @@ function parseTimedSectionItems(lines, category) {
       repetitions_per_set: null,
       rest_seconds: null,
       training_weight: null,
+      preparation: null,
+      movement_trajectory: null,
       notes,
     });
   }
@@ -170,10 +174,94 @@ function parseCompactItems(lines) {
       repetitions_per_set: repetitionsMatch?.[1]?.replace(/\s+/g, " ") || null,
       rest_seconds: secondsFrom(restMatch?.[1]),
       training_weight: weightMatch?.[1]?.trim() || null,
+      preparation: null,
+      movement_trajectory: null,
       notes: details,
     });
   }
   return items;
+}
+
+function parseActionGuidance(lines) {
+  const start = lines.findIndex((line) => line === "训练动作要点");
+  if (start < 0) return new Map();
+  const relativeEnd = lines.slice(start + 1).findIndex((line) => /^(护具使用|周中复习计划)/.test(line));
+  const end = relativeEnd < 0 ? lines.length : start + 1 + relativeEnd;
+  const preparationLabels = new Set(["站位与准备", "动作规范", "站位与握法", "设置"]);
+  const trajectoryLabels = new Set(["动作轨迹", "发力逻辑", "发力"]);
+  const otherLabels = new Set(["常见错误", "重量与组数", "训练安排", "要点"]);
+  const guidance = new Map();
+  let current = null;
+  let mode = null;
+
+  for (const line of lines.slice(start + 1, end)) {
+    const action = line.match(/^\d+[.、]\s+(.+)$/);
+    if (action) {
+      current = { preparation: [], movement_trajectory: [] };
+      guidance.set(action[1].trim(), current);
+      mode = null;
+      continue;
+    }
+    if (preparationLabels.has(line)) {
+      mode = "preparation";
+      continue;
+    }
+    if (trajectoryLabels.has(line)) {
+      mode = "movement_trajectory";
+      continue;
+    }
+    if (otherLabels.has(line)) {
+      mode = null;
+      continue;
+    }
+    if (current && mode) current[mode].push(line);
+  }
+
+  for (const [name, content] of guidance) {
+    guidance.set(name, {
+      preparation: content.preparation.join("\n") || null,
+      movement_trajectory: content.movement_trajectory.join("\n") || null,
+    });
+  }
+  return guidance;
+}
+
+function parseProtectiveGear(lines) {
+  const start = lines.findIndex((line) => line === "护具使用");
+  if (start < 0) return [];
+  const relativeEnd = lines.slice(start + 1).findIndex((line) => /^(训练核心原则|周中复习计划)/.test(line));
+  const end = relativeEnd < 0 ? lines.length : start + 1 + relativeEnd;
+  const gearPattern = /^(助力带|健身手套|训练腰带|举重腰带|护腕|护膝|护肘|护踝|拉力带|举重鞋)(?:[：:]?\s*(.*))?$/;
+  const gear = [];
+  let current = null;
+
+  const finishCurrent = () => {
+    if (!current) return;
+    const fragments = current.lines
+      .flatMap((line) => line.split(/(?<=[。；;])|，(?=避免|禁止|不可|不要|立即|不提供|不能)/))
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const precautions = fragments.filter((line) => /避免|禁止|不可|不要|立即|不提供|不能|风险|疼痛|不适|过紧/.test(line));
+    const usage = fragments.filter((line) => !precautions.includes(line));
+    gear.push({
+      sequence: gear.length + 1,
+      name: current.name,
+      usage_instructions: usage.join("\n") || null,
+      precautions: precautions.join("\n") || null,
+    });
+  };
+
+  for (const line of lines.slice(start + 1, end)) {
+    const match = line.match(gearPattern);
+    if (match) {
+      finishCurrent();
+      current = { name: match[1], lines: match[2] ? [match[2]] : [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  finishCurrent();
+  return gear;
 }
 
 export function parseTrainingDocument(rawContent) {
@@ -181,20 +269,33 @@ export function parseTrainingDocument(rawContent) {
   if (!normalizedContent) throw new TypeError("raw_content must not be empty");
   const lines = normalizedContent.split("\n").map((line) => line.trim()).filter(Boolean);
   const title = titleFrom(lines);
-  const exerciseItems = parseExerciseItems(lines);
+  const guidance = parseActionGuidance(lines);
+  const exerciseItems = parseExerciseItems(lines).map((item) => ({
+    ...item,
+    ...(guidance.get(item.name) || {}),
+  }));
   const structuredItems = [
     ...parseTimedSectionItems(lines, "热身"),
     ...exerciseItems,
     ...parseTimedSectionItems(lines, "拉伸放松"),
   ];
-  const items = structuredItems.length > 0 ? structuredItems : parseCompactItems(lines);
-  items.forEach((item, index) => { item.sequence = index + 1; });
+  const parsedItems = structuredItems.length > 0 ? structuredItems : parseCompactItems(lines);
+  for (const item of parsedItems) Object.assign(item, guidance.get(item.name) || {});
+  const preWorkout = parsedItems.filter((item) => item.category === "热身");
+  const postWorkoutStretches = parsedItems.filter((item) => item.category === "拉伸放松");
+  const items = parsedItems.filter((item) => !["热身", "拉伸放松"].includes(item.category));
+  for (const group of [preWorkout, items, postWorkoutStretches]) {
+    group.forEach((item, index) => { item.sequence = index + 1; });
+  }
 
   return {
     time: dateFrom(lines),
     title,
     duration_minutes: totalDurationFrom(lines, title),
     raw_content: normalizedContent,
+    pre_workout: preWorkout,
     items,
+    post_workout_stretches: postWorkoutStretches,
+    protective_gear: parseProtectiveGear(lines),
   };
 }

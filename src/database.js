@@ -54,6 +54,21 @@ export async function initializeDatabase() {
   const sql = await readFile(schemaPath, "utf8");
   const statements = sql.split(/;\s*(?:\n|$)/).map((statement) => statement.trim()).filter(Boolean);
   for (const statement of statements) await getPool().query(statement);
+  await ensureColumn("training_plans", "pre_workout_content_ids", "JSON NULL AFTER duration_minutes");
+  await ensureColumn("training_plans", "post_workout_stretch_content_ids", "JSON NULL AFTER pre_workout_content_ids");
+  await ensureColumn("training_items", "preparation", "TEXT NULL AFTER training_weight");
+  await ensureColumn("training_items", "movement_trajectory", "TEXT NULL AFTER preparation");
+}
+
+async function ensureColumn(tableName, columnName, definition) {
+  const [rows] = await getPool().execute(
+    `SELECT 1
+       FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
+      LIMIT 1`,
+    [tableName, columnName],
+  );
+  if (rows.length === 0) await getPool().query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`${columnName}\` ${definition}`);
 }
 
 export async function closeDatabase() {
@@ -82,8 +97,9 @@ export async function insertTrainingPlan(plan) {
       await connection.execute(
         `INSERT INTO training_items
           (item_id, sequence_no, category, duration_text, duration_minutes, name,
-           set_count, repetitions_per_set, rest_seconds, training_weight, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           set_count, repetitions_per_set, rest_seconds, training_weight,
+           preparation, movement_trajectory, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           plan.itemid,
           item.sequence,
@@ -95,17 +111,57 @@ export async function insertTrainingPlan(plan) {
           item.repetitions_per_set,
           item.rest_seconds,
           item.training_weight,
+          item.preparation,
+          item.movement_trajectory,
           item.notes,
         ],
       );
     }
+    const preWorkoutContentIds = await insertContentRows(connection, "pre_workout_items", plan.itemid, plan.pre_workout);
+    const postWorkoutContentIds = await insertContentRows(
+      connection,
+      "post_workout_stretch_items",
+      plan.itemid,
+      plan.post_workout_stretches,
+    );
+    const protectiveGearIds = [];
+    for (const gear of plan.protective_gear) {
+      const [result] = await connection.execute(
+        `INSERT INTO protective_gear_items
+          (item_id, sequence_no, name, usage_instructions, precautions)
+         VALUES (?, ?, ?, ?, ?)`,
+        [plan.itemid, gear.sequence, gear.name, gear.usage_instructions, gear.precautions],
+      );
+      protectiveGearIds.push(result.insertId);
+    }
+    await connection.execute(
+      `UPDATE training_plans
+          SET pre_workout_content_ids = ?, post_workout_stretch_content_ids = ?
+        WHERE item_id = ?`,
+      [JSON.stringify(preWorkoutContentIds), JSON.stringify(postWorkoutContentIds), plan.itemid],
+    );
     await connection.commit();
+    return { preWorkoutContentIds, postWorkoutContentIds, protectiveGearIds };
   } catch (error) {
     await connection.rollback();
     throw error;
   } finally {
     connection.release();
   }
+}
+
+async function insertContentRows(connection, tableName, itemId, contentItems) {
+  const contentIds = [];
+  for (const item of contentItems) {
+    const [result] = await connection.execute(
+      `INSERT INTO \`${tableName}\`
+        (item_id, sequence_no, name, duration_text, duration_minutes, instructions)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [itemId, item.sequence, item.name, item.time, item.duration_minutes, item.notes],
+    );
+    contentIds.push(result.insertId);
+  }
+  return contentIds;
 }
 
 function mapItem(row) {
@@ -117,14 +173,56 @@ function mapItem(row) {
     repetitions_per_set: row.repetitions_per_set,
     rest_seconds: row.rest_seconds,
     training_weight: row.training_weight,
+    preparation: row.preparation,
+    movement_trajectory: row.movement_trajectory,
     notes: row.notes,
   };
+}
+
+function mapContentItem(row) {
+  return {
+    content_id: row.id,
+    time: row.duration_text,
+    name: row.name,
+    instructions: row.instructions,
+  };
+}
+
+function mapProtectiveGear(row) {
+  return {
+    gear_id: row.id,
+    name: row.name,
+    usage_instructions: row.usage_instructions,
+    precautions: row.precautions,
+  };
+}
+
+function groupByItemId(rows) {
+  const grouped = new Map();
+  for (const row of rows) {
+    const records = grouped.get(row.item_id) || [];
+    records.push(row);
+    grouped.set(row.item_id, records);
+  }
+  return grouped;
+}
+
+function jsonIdList(value) {
+  if (Array.isArray(value)) return value;
+  if (value == null || value === "") return [];
+  try {
+    const parsed = JSON.parse(String(value));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function selectRecentTrainingPlans(requestedLimit) {
   const limit = Math.min(Math.max(Number(requestedLimit) || 1, 1), 100);
   const [plans] = await getPool().query(
-    `SELECT p.item_id, p.training_date, p.title, p.duration_minutes, p.raw_content,
+    `SELECT p.item_id, p.training_date, p.title, p.duration_minutes,
+            p.pre_workout_content_ids, p.post_workout_stretch_content_ids, p.raw_content,
             p.imported_at, d.document_url, d.document_type, d.document_token
        FROM training_plans p
        JOIN source_documents d ON d.item_id = p.item_id
@@ -137,29 +235,54 @@ export async function selectRecentTrainingPlans(requestedLimit) {
   const placeholders = itemIds.map(() => "?").join(", ");
   const [items] = await getPool().query(
     `SELECT item_id, sequence_no, category, duration_text, name, set_count,
-            repetitions_per_set, rest_seconds, training_weight, notes
+            repetitions_per_set, rest_seconds, training_weight,
+            preparation, movement_trajectory, notes
        FROM training_items
       WHERE item_id IN (${placeholders})
       ORDER BY item_id, sequence_no`,
     itemIds,
   );
-  const itemsByPlan = new Map();
-  for (const item of items) {
-    const groupedItems = itemsByPlan.get(item.item_id) || [];
-    groupedItems.push(item);
-    itemsByPlan.set(item.item_id, groupedItems);
-  }
+  const [preWorkoutItems] = await getPool().query(
+    `SELECT id, item_id, sequence_no, name, duration_text, instructions
+       FROM pre_workout_items
+      WHERE item_id IN (${placeholders})
+      ORDER BY item_id, sequence_no`,
+    itemIds,
+  );
+  const [postWorkoutItems] = await getPool().query(
+    `SELECT id, item_id, sequence_no, name, duration_text, instructions
+       FROM post_workout_stretch_items
+      WHERE item_id IN (${placeholders})
+      ORDER BY item_id, sequence_no`,
+    itemIds,
+  );
+  const [protectiveGearItems] = await getPool().query(
+    `SELECT id, item_id, sequence_no, name, usage_instructions, precautions
+       FROM protective_gear_items
+      WHERE item_id IN (${placeholders})
+      ORDER BY item_id, sequence_no`,
+    itemIds,
+  );
+  const itemsByPlan = groupByItemId(items);
+  const preWorkoutByPlan = groupByItemId(preWorkoutItems);
+  const postWorkoutByPlan = groupByItemId(postWorkoutItems);
+  const protectiveGearByPlan = groupByItemId(protectiveGearItems);
 
   return plans.map((plan) => ({
     itemid: plan.item_id,
     time: plan.training_date,
     title: plan.title,
     duration_minutes: plan.duration_minutes,
+    pre_workout_content_ids: jsonIdList(plan.pre_workout_content_ids),
+    post_workout_stretch_content_ids: jsonIdList(plan.post_workout_stretch_content_ids),
     raw_content: plan.raw_content,
     source_url: plan.document_url,
     document_type: plan.document_type,
     document_token: plan.document_token,
     imported_at: `${String(plan.imported_at).replace(" ", "T").replace(/Z$/, "")}Z`,
+    pre_workout: (preWorkoutByPlan.get(plan.item_id) || []).map(mapContentItem),
     items: (itemsByPlan.get(plan.item_id) || []).map(mapItem),
+    post_workout_stretches: (postWorkoutByPlan.get(plan.item_id) || []).map(mapContentItem),
+    protective_gear: (protectiveGearByPlan.get(plan.item_id) || []).map(mapProtectiveGear),
   }));
 }

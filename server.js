@@ -204,7 +204,7 @@ const dispatcher = new Lark.EventDispatcher({}).register({
       });
       await reply(
         message.message_id,
-        `训练计划已分析并写入数据库，共识别 ${plan.items.length} 个项目。App 里点“同步最新私教课”即可导入。\n\n${compactSummary(rawContent)}`,
+        `训练计划已分析并写入数据库，共识别 ${plan.pre_workout.length} 项运动前准备、${plan.items.length} 个主训练动作、${plan.post_workout_stretches.length} 项运动后拉伸和 ${plan.protective_gear.length} 种护具。App 里点“同步最新私教课”即可导入。\n\n${compactSummary(rawContent)}`,
       );
     } catch (error) {
       console.error("Motion Note document import failed", error);
