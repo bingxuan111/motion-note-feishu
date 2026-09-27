@@ -52,9 +52,23 @@ x-motionnote-key: <APP_SYNC_SECRET>
 
 `document_type` 和 `document_token` 可省略，飞书 URL 能识别时会自动提取。成功返回 HTTP 201。
 
-### `GET /api/latest-plan`
+### `GET /api/latest-plan/abstract`
 
-从 MySQL 查询最新一条计划，返回 `{ "plan": null }` 或 `{ "plan": { ... } }`。URL 保持不变，以兼容现有 App；不再读取 `latest-plan.json`。
+返回最新计划的 `id`、`item_id`、日期、标题、总时长以及运动前、运动后内容 ID 集合；同时通过 `item_id` 关联 `source_documents`，返回 `document_url` 和 `document_token`。响应中的 `pre_workout_contents` 和 `post_workout_stretch_contents` 是按主键 ID 联表得到的 `{ id, name }` 数组。没有计划时返回 JSON `null`。
+
+### `GET /api/latest-plan/pre_workout?itemid=<UUID>`
+
+先读取该计划的 `pre_workout_content_ids`，再按 ID 和 `item_id` 从 `pre_workout_items` 查询，直接返回内容数组。每项包含 `id`、`name`、`sequence_no`、`duration_text`、`duration_minutes` 和 `instructions`。
+
+### `GET /api/latest-plan/post_workout_stretch?itemid=<UUID>`
+
+先读取该计划的 `post_workout_stretch_content_ids`，再按 ID 和 `item_id` 从 `post_workout_stretch_items` 查询，直接返回同结构的内容数组。
+
+### `GET /api/latest-plan/train_item?itemid=<UUID>&seqn=<序号>`
+
+按 `item_id` 和 `sequence_no` 精确查询一条主训练内容，返回除 `created_at` 外的全部数据库字段。计划、内容或参数不存在时分别返回 404 或 400。
+
+原来的 `GET /api/latest-plan` 已拆除并返回 404。
 
 ### `GET /api/recent-plans?limit=N`
 

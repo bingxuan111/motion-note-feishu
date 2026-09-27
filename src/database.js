@@ -218,6 +218,106 @@ function jsonIdList(value) {
   }
 }
 
+async function selectNamesByPrimaryIds(tableName, ids) {
+  if (ids.length === 0) return [];
+  const placeholders = ids.map(() => "?").join(", ");
+  const [rows] = await getPool().query(
+    `SELECT id, name FROM \`${tableName}\` WHERE id IN (${placeholders})`,
+    ids,
+  );
+  const rowsById = new Map(rows.map((row) => [Number(row.id), row]));
+  return ids.flatMap((id) => {
+    const row = rowsById.get(Number(id));
+    return row ? [{ id: Number(row.id), name: row.name }] : [];
+  });
+}
+
+export async function selectLatestPlanAbstract() {
+  const [rows] = await getPool().query(
+    `SELECT p.id, p.item_id, p.training_date, p.title, p.duration_minutes,
+            p.pre_workout_content_ids, p.post_workout_stretch_content_ids,
+            d.document_url, d.document_token
+       FROM training_plans p
+       LEFT JOIN source_documents d ON d.item_id = p.item_id
+      ORDER BY p.imported_at DESC, p.id DESC
+      LIMIT 1`,
+  );
+  if (rows.length === 0) return null;
+  const plan = rows[0];
+  const preWorkoutContentIds = jsonIdList(plan.pre_workout_content_ids).map(Number);
+  const postWorkoutStretchContentIds = jsonIdList(plan.post_workout_stretch_content_ids).map(Number);
+  const [preWorkoutContents, postWorkoutStretchContents] = await Promise.all([
+    selectNamesByPrimaryIds("pre_workout_items", preWorkoutContentIds),
+    selectNamesByPrimaryIds("post_workout_stretch_items", postWorkoutStretchContentIds),
+  ]);
+  return {
+    id: Number(plan.id),
+    item_id: plan.item_id,
+    training_date: plan.training_date,
+    title: plan.title,
+    duration_minutes: plan.duration_minutes,
+    document_url: plan.document_url,
+    document_token: plan.document_token,
+    pre_workout_content_ids: preWorkoutContentIds,
+    post_workout_stretch_content_ids: postWorkoutStretchContentIds,
+    pre_workout_contents: preWorkoutContents,
+    post_workout_stretch_contents: postWorkoutStretchContents,
+  };
+}
+
+async function selectPlanContentItems(itemId, planColumn, tableName) {
+  const [plans] = await getPool().execute(
+    `SELECT \`${planColumn}\` AS content_ids FROM training_plans WHERE item_id = ? LIMIT 1`,
+    [itemId],
+  );
+  if (plans.length === 0) return null;
+  const contentIds = jsonIdList(plans[0].content_ids).map(Number);
+  if (contentIds.length === 0) return [];
+  const placeholders = contentIds.map(() => "?").join(", ");
+  const [rows] = await getPool().query(
+    `SELECT id, name, sequence_no, duration_text, duration_minutes, instructions
+       FROM \`${tableName}\`
+      WHERE item_id = ? AND id IN (${placeholders})
+      ORDER BY sequence_no, id`,
+    [itemId, ...contentIds],
+  );
+  return rows.map((row) => ({
+    id: Number(row.id),
+    name: row.name,
+    sequence_no: row.sequence_no,
+    duration_text: row.duration_text,
+    duration_minutes: row.duration_minutes == null ? null : Number(row.duration_minutes),
+    instructions: row.instructions,
+  }));
+}
+
+export function selectPreWorkoutItems(itemId) {
+  return selectPlanContentItems(itemId, "pre_workout_content_ids", "pre_workout_items");
+}
+
+export function selectPostWorkoutStretchItems(itemId) {
+  return selectPlanContentItems(itemId, "post_workout_stretch_content_ids", "post_workout_stretch_items");
+}
+
+export async function selectTrainingItem(itemId, sequenceNumber) {
+  const [rows] = await getPool().execute(
+    `SELECT id, item_id, sequence_no, category, duration_text, duration_minutes,
+            name, set_count, repetitions_per_set, rest_seconds, training_weight,
+            preparation, movement_trajectory, notes
+       FROM training_items
+      WHERE item_id = ? AND sequence_no = ?
+      LIMIT 1`,
+    [itemId, sequenceNumber],
+  );
+  if (rows.length === 0) return null;
+  const item = rows[0];
+  return {
+    ...item,
+    id: Number(item.id),
+    duration_minutes: item.duration_minutes == null ? null : Number(item.duration_minutes),
+  };
+}
+
 export async function selectRecentTrainingPlans(requestedLimit) {
   const limit = Math.min(Math.max(Number(requestedLimit) || 1, 1), 100);
   const [plans] = await getPool().query(

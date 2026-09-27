@@ -1,6 +1,14 @@
 import http from "node:http";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import { closeDatabase, initializeDatabase, selectRecentTrainingPlans } from "./src/database.js";
+import {
+  closeDatabase,
+  initializeDatabase,
+  selectLatestPlanAbstract,
+  selectPostWorkoutStretchItems,
+  selectPreWorkoutItems,
+  selectRecentTrainingPlans,
+  selectTrainingItem,
+} from "./src/database.js";
 import { writeTrainingData } from "./src/training-plan-service.js";
 
 const port = Number(process.env.PORT || 3000);
@@ -54,6 +62,13 @@ function extractDocumentReference(text) {
   return { type: match[0].split("/")[0].toLowerCase(), token: match[1], sourceURL };
 }
 
+function itemIdFrom(url) {
+  const itemId = url.searchParams.get("itemid")?.trim() || "";
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(itemId)
+    ? itemId
+    : null;
+}
+
 async function handleRequest(request, response) {
   const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
   if (request.method === "GET" && url.pathname === "/health") {
@@ -61,7 +76,9 @@ async function handleRequest(request, response) {
     return;
   }
 
-  if (["/api/latest-plan", "/api/recent-plans", "/api/write-data"].includes(url.pathname) && !isAuthorized(request)) {
+  const protectedEndpoint = url.pathname.startsWith("/api/latest-plan/") ||
+    ["/api/recent-plans", "/api/write-data"].includes(url.pathname);
+  if (protectedEndpoint && !isAuthorized(request)) {
     sendJSON(response, 401, { error: "unauthorized" });
     return;
   }
@@ -88,12 +105,67 @@ async function handleRequest(request, response) {
     return;
   }
 
-  if (request.method === "GET" && url.pathname === "/api/latest-plan") {
+  if (request.method === "GET" && url.pathname === "/api/latest-plan/abstract") {
     try {
-      const [plan = null] = await selectRecentTrainingPlans(1);
-      sendJSON(response, 200, { plan });
+      sendJSON(response, 200, await selectLatestPlanAbstract());
     } catch (error) {
-      console.error("Motion Note failed to load the latest plan", error);
+      console.error("Motion Note failed to load the latest plan abstract", error);
+      sendJSON(response, 500, { error: "database_read_failed" });
+    }
+    return;
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/latest-plan/pre_workout") {
+    const itemId = itemIdFrom(url);
+    if (!itemId) {
+      sendJSON(response, 400, { error: "invalid_itemid", message: "itemid must be a UUID" });
+      return;
+    }
+    try {
+      const items = await selectPreWorkoutItems(itemId);
+      if (items === null) sendJSON(response, 404, { error: "plan_not_found" });
+      else sendJSON(response, 200, items);
+    } catch (error) {
+      console.error("Motion Note failed to load pre-workout items", error);
+      sendJSON(response, 500, { error: "database_read_failed" });
+    }
+    return;
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/latest-plan/post_workout_stretch") {
+    const itemId = itemIdFrom(url);
+    if (!itemId) {
+      sendJSON(response, 400, { error: "invalid_itemid", message: "itemid must be a UUID" });
+      return;
+    }
+    try {
+      const items = await selectPostWorkoutStretchItems(itemId);
+      if (items === null) sendJSON(response, 404, { error: "plan_not_found" });
+      else sendJSON(response, 200, items);
+    } catch (error) {
+      console.error("Motion Note failed to load post-workout stretch items", error);
+      sendJSON(response, 500, { error: "database_read_failed" });
+    }
+    return;
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/latest-plan/train_item") {
+    const itemId = itemIdFrom(url);
+    const sequenceText = url.searchParams.get("seqn") || "";
+    if (!itemId) {
+      sendJSON(response, 400, { error: "invalid_itemid", message: "itemid must be a UUID" });
+      return;
+    }
+    if (!/^\d+$/.test(sequenceText) || Number(sequenceText) < 1 || Number(sequenceText) > 65535) {
+      sendJSON(response, 400, { error: "invalid_seqn", message: "seqn must be an integer between 1 and 65535" });
+      return;
+    }
+    try {
+      const item = await selectTrainingItem(itemId, Number(sequenceText));
+      if (item === null) sendJSON(response, 404, { error: "training_item_not_found" });
+      else sendJSON(response, 200, item);
+    } catch (error) {
+      console.error("Motion Note failed to load the training item", error);
       sendJSON(response, 500, { error: "database_read_failed" });
     }
     return;
