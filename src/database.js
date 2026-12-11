@@ -1,9 +1,24 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 
 const schemaPath = fileURLToPath(new URL("../database/schema.sql", import.meta.url));
 let pool;
+
+function columnText(value, max, bytes = false) {
+  if (value == null) return null;
+  if (bytes && Buffer.byteLength(value, "utf8") <= max) return value;
+  if (!bytes && value.length <= max) return value;
+  let size = 0;
+  let end = 0;
+  for (const character of value) {
+    size += bytes ? Buffer.byteLength(character, "utf8") : 1;
+    if (size > max) break;
+    end += character.length;
+  }
+  return value.slice(0, end);
+}
 
 function databaseConfig() {
   const databaseURL = process.env.MYSQL_URL || process.env.DATABASE_URL;
@@ -58,6 +73,7 @@ export async function initializeDatabase() {
   await ensureColumn("training_plans", "post_workout_stretch_content_ids", "JSON NULL AFTER pre_workout_content_ids");
   await ensureColumn("training_items", "preparation", "TEXT NULL AFTER training_weight");
   await ensureColumn("training_items", "movement_trajectory", "TEXT NULL AFTER preparation");
+  await ensureColumn("training_items", "rest_text", "TEXT NULL AFTER rest_seconds");
 }
 
 async function ensureColumn(tableName, columnName, definition) {
@@ -77,15 +93,53 @@ export async function closeDatabase() {
   pool = undefined;
 }
 
-export async function insertTrainingPlan(plan) {
-  const connection = await getPool().getConnection();
+function documentAddress(value) {
   try {
+    const url = new URL(value);
+    const path = url.pathname.match(/^\/(?:docx|docs|wiki)\/[A-Za-z0-9_-]+(?=\/?$)/)?.[0];
+    const isFeishu = /(?:^|\.)(?:feishu\.cn|larksuite\.com|larkoffice\.com)$/i.test(url.hostname);
+    if (isFeishu && path && (url.protocol === "https:" || url.protocol === "http:")) {
+      return { key: url.origin + path, path };
+    }
+  } catch {
+    // Older rows may contain source values that do not parse as URLs.
+  }
+  return { key: value, path: null };
+}
+
+async function priorDocumentItems(connection, source, address) {
+  const [rows] = address.path
+    ? await connection.execute("SELECT item_id, document_url FROM source_documents WHERE LOCATE(?, document_url) > 0", [address.path])
+    : await connection.execute("SELECT item_id, document_url FROM source_documents WHERE document_url = ?", [source]);
+  return rows.filter(row => documentAddress(row.document_url).key === address.key).map(row => row.item_id);
+}
+
+export async function insertTrainingPlan(plan) {
+  const address = documentAddress(plan.source_url);
+  const lockName = "motion-note:" + createHash("sha256").update(address.key).digest("base64url");
+  const connection = await getPool().getConnection();
+  let locked = false;
+  let transaction = false;
+  const issues = [];
+  const textFor = location => (value, field, max, bytes = false) => {
+    const stored = columnText(value, max, bytes);
+    if (value != null && stored !== value) issues.push({ kind: "truncated", location, field });
+    return stored;
+  };
+  try {
+    // Release this connection-scoped lock only after commit or rollback, including on concurrent first imports.
+    const [[lock]] = await connection.execute("SELECT GET_LOCK(?, 10) AS acquired", [lockName]);
+    if (lock.acquired !== 1) throw new Error("Timed out waiting to import this document");
+    locked = true;
     await connection.beginTransaction();
+    transaction = true;
+    const priorItems = await priorDocumentItems(connection, plan.source_url, address);
+    const planText = textFor("训练计划");
     await connection.execute(
       `INSERT INTO training_plans
         (item_id, training_date, title, duration_minutes, raw_content, imported_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [plan.itemid, plan.time, plan.title, plan.duration_minutes, plan.raw_content, new Date(plan.imported_at)],
+      [plan.itemid, plan.time, planText(plan.title, "标题", 255), plan.duration_minutes, plan.raw_content, new Date(plan.imported_at)],
     );
     await connection.execute(
       `INSERT INTO source_documents
@@ -94,43 +148,48 @@ export async function insertTrainingPlan(plan) {
       [plan.itemid, plan.source_url, plan.document_type, plan.document_token],
     );
     for (const item of plan.items) {
+      const text = textFor("主训练第 " + item.sequence + " 项「" + item.name + "」");
       await connection.execute(
         `INSERT INTO training_items
           (item_id, sequence_no, category, duration_text, duration_minutes, name,
-           set_count, repetitions_per_set, rest_seconds, training_weight,
+           set_count, repetitions_per_set, rest_seconds, rest_text, training_weight,
            preparation, movement_trajectory, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           plan.itemid,
           item.sequence,
           item.category,
-          item.time,
+          text(item.time, "时长", 64),
           item.duration_minutes,
-          item.name,
+          text(item.name, "动作名称", 255),
           item.sets,
-          item.repetitions_per_set,
+          text(item.repetitions_per_set, "每组次数", 64),
           item.rest_seconds,
-          item.training_weight,
-          item.preparation,
-          item.movement_trajectory,
-          item.notes,
+          text(item.rest_text, "组间休息", 65_535, true),
+          text(item.training_weight, "重量", 128),
+          text(item.preparation, "站位准备", 65_535, true),
+          text(item.movement_trajectory, "动作轨迹", 65_535, true),
+          text(item.notes, "备注", 65_535, true),
         ],
       );
     }
-    const preWorkoutContentIds = await insertContentRows(connection, "pre_workout_items", plan.itemid, plan.pre_workout);
+    const preWorkoutContentIds = await insertContentRows(connection, "pre_workout_items", plan.itemid, plan.pre_workout, textFor);
     const postWorkoutContentIds = await insertContentRows(
       connection,
       "post_workout_stretch_items",
       plan.itemid,
       plan.post_workout_stretches,
+      textFor,
     );
     const protectiveGearIds = [];
     for (const gear of plan.protective_gear) {
+      const text = textFor("护具第 " + gear.sequence + " 项「" + gear.name + "」");
       const [result] = await connection.execute(
         `INSERT INTO protective_gear_items
           (item_id, sequence_no, name, usage_instructions, precautions)
          VALUES (?, ?, ?, ?, ?)`,
-        [plan.itemid, gear.sequence, gear.name, gear.usage_instructions, gear.precautions],
+        [plan.itemid, gear.sequence, text(gear.name, "名称", 128),
+          text(gear.usage_instructions, "使用方式", 65_535, true), text(gear.precautions, "注意事项", 65_535, true)],
       );
       protectiveGearIds.push(result.insertId);
     }
@@ -140,24 +199,40 @@ export async function insertTrainingPlan(plan) {
         WHERE item_id = ?`,
       [JSON.stringify(preWorkoutContentIds), JSON.stringify(postWorkoutContentIds), plan.itemid],
     );
+    let replacedPlanCount = 0;
+    if (priorItems.length) {
+      const [deleted] = await connection.query("DELETE FROM training_plans WHERE item_id IN (?)", [priorItems]);
+      replacedPlanCount = deleted.affectedRows;
+    }
     await connection.commit();
-    return { preWorkoutContentIds, postWorkoutContentIds, protectiveGearIds };
+    transaction = false;
+    return { preWorkoutContentIds, postWorkoutContentIds, protectiveGearIds, issues, replacedPlanCount };
   } catch (error) {
-    await connection.rollback();
+    if (transaction) await connection.rollback().catch(() => connection.destroy());
     throw error;
   } finally {
+    if (locked) {
+      try {
+        const [[lock]] = await connection.execute("SELECT RELEASE_LOCK(?) AS released", [lockName]);
+        if (lock.released !== 1) connection.destroy();
+      } catch {
+        connection.destroy();
+      }
+    }
     connection.release();
   }
 }
 
-async function insertContentRows(connection, tableName, itemId, contentItems) {
+async function insertContentRows(connection, tableName, itemId, contentItems, textFor) {
   const contentIds = [];
   for (const item of contentItems) {
+    const text = textFor(item.category + "第 " + item.sequence + " 项「" + item.name + "」");
     const [result] = await connection.execute(
       `INSERT INTO \`${tableName}\`
         (item_id, sequence_no, name, duration_text, duration_minutes, instructions)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [itemId, item.sequence, item.name, item.time, item.duration_minutes, item.notes],
+      [itemId, item.sequence, text(item.name, "名称", 255), text(item.time, "时长", 64),
+        item.duration_minutes, text(item.notes, "说明", 65_535, true)],
     );
     contentIds.push(result.insertId);
   }
@@ -172,6 +247,7 @@ function mapItem(row) {
     sets: row.set_count,
     repetitions_per_set: row.repetitions_per_set,
     rest_seconds: row.rest_seconds,
+    rest_text: row.rest_text,
     training_weight: row.training_weight,
     preparation: row.preparation,
     movement_trajectory: row.movement_trajectory,
@@ -302,7 +378,7 @@ export function selectPostWorkoutStretchItems(itemId) {
 export async function selectTrainingItem(itemId, sequenceNumber) {
   const [rows] = await getPool().execute(
     `SELECT id, item_id, sequence_no, category, duration_text, duration_minutes,
-            name, set_count, repetitions_per_set, rest_seconds, training_weight,
+            name, set_count, repetitions_per_set, rest_seconds, rest_text, training_weight,
             preparation, movement_trajectory, notes
        FROM training_items
       WHERE item_id = ? AND sequence_no = ?
@@ -335,7 +411,7 @@ export async function selectRecentTrainingPlans(requestedLimit) {
   const placeholders = itemIds.map(() => "?").join(", ");
   const [items] = await getPool().query(
     `SELECT item_id, sequence_no, category, duration_text, name, set_count,
-            repetitions_per_set, rest_seconds, training_weight,
+            repetitions_per_set, rest_seconds, rest_text, training_weight,
             preparation, movement_trajectory, notes
        FROM training_items
       WHERE item_id IN (${placeholders})

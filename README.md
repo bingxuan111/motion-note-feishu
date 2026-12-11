@@ -52,6 +52,8 @@ x-motionnote-key: <APP_SYNC_SECRET>
 
 `document_type` 和 `document_token` 可省略，飞书 URL 能识别时会自动提取。成功返回 HTTP 201。
 
+同一文档地址重复导入时，新计划会生成新 `item_id`，并在同一事务里删除旧计划及关联数据。飞书文档链接按站点和文档路径匹配，忽略分享参数和锚点。响应中的 `replaced_plan_count` 表示替换掉的旧计划数量。
+
 ### `GET /api/latest-plan/abstract`
 
 返回最新计划的 `id`、`item_id`、日期、标题、总时长以及运动前、运动后内容 ID 集合；同时通过 `item_id` 关联 `source_documents`，返回 `document_url` 和 `document_token`。响应中的 `pre_workout_contents` 和 `post_workout_stretch_contents` 是按主键 ID 联表得到的 `{ id, name }` 数组。没有计划时返回 JSON `null`。
@@ -67,6 +69,8 @@ x-motionnote-key: <APP_SYNC_SECRET>
 ### `GET /api/latest-plan/train_item?itemid=<UUID>&seqn=<序号>`
 
 按 `item_id` 和 `sequence_no` 精确查询一条主训练内容，返回除 `created_at` 外的全部数据库字段。计划、内容或参数不存在时分别返回 404 或 400。
+
+`rest_text` 保存组间休息原文。可换算的时长通过 `rest_seconds` 返回，区间取中间值；只有描述、没有明确时间时，`rest_seconds` 为 `null`。
 
 原来的 `GET /api/latest-plan` 已拆除并返回 404。
 

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS training_items (
   set_count SMALLINT UNSIGNED NULL,
   repetitions_per_set VARCHAR(64) NULL,
   rest_seconds INT UNSIGNED NULL,
+  rest_text TEXT NULL,
   training_weight VARCHAR(128) NULL,
   preparation TEXT NULL,
   movement_trajectory TEXT NULL,

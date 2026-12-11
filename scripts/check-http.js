@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { closeDatabase, getPool } from "../src/database.js";
 
 const baseURL = `http://127.0.0.1:${process.env.PORT || 3000}`;
 const headers = { "x-motionnote-key": process.env.APP_SYNC_SECRET };
-let testItemId;
+const documentToken = "http-check-" + randomUUID();
+const sourceURL = `https://example.feishu.cn/docx/${documentToken}`;
+const originalURL = sourceURL + "?from=first";
+const testIds = [];
 
 try {
   const health = await fetch(`${baseURL}/health`);
@@ -51,20 +55,22 @@ try {
 股四头肌拉伸
 5 min
 每侧保持拉伸`,
-      source_url: "https://example.com/docx/http-check",
-      document_token: "http-check-token",
+      source_url: originalURL,
+      document_token: documentToken,
     }),
   });
   assert.equal(write.status, 201);
   const written = await write.json();
-  testItemId = written.plan.itemid;
+  const testItemId = written.plan.itemid;
+  testIds.push(testItemId);
+  assert.equal(written.plan.replaced_plan_count, 0);
 
   const abstract = await fetch(`${baseURL}/api/latest-plan/abstract`, { headers });
   const abstractBody = await abstract.json();
   assert.equal(abstract.status, 200);
   assert.equal(abstractBody.item_id, testItemId);
-  assert.equal(abstractBody.document_url, "https://example.com/docx/http-check");
-  assert.equal(abstractBody.document_token, "http-check-token");
+  assert.equal(abstractBody.document_url, originalURL);
+  assert.equal(abstractBody.document_token, documentToken);
   assert.equal(abstractBody.pre_workout_content_ids.length, 1);
   assert.equal(abstractBody.pre_workout_contents[0].id, abstractBody.pre_workout_content_ids[0]);
   assert.equal(abstractBody.pre_workout_contents[0].name, "动态拉伸");
@@ -104,8 +110,30 @@ try {
 
   const invalidLimit = await fetch(`${baseURL}/api/recent-plans?limit=101`, { headers });
   assert.equal(invalidLimit.status, 400);
-  console.log("HTTP health, authentication, write, latest and recent-plan endpoints are working");
+
+  const replacement = await fetch(`${baseURL}/api/write-data`, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({
+      raw_content: "新训练计划\n动作 1：俯卧撑（8 分钟）\n组数：2\n次数：10",
+      source_url: sourceURL + "/?from=second#details",
+    }),
+  });
+  assert.equal(replacement.status, 201);
+  const { plan: newPlan } = await replacement.json();
+  testIds.push(newPlan.itemid);
+  assert.notEqual(newPlan.itemid, testItemId);
+  assert.equal(newPlan.replaced_plan_count, 1);
+  for (const table of ["training_plans", "source_documents", "training_items", "pre_workout_items",
+    "post_workout_stretch_items", "protective_gear_items"]) {
+    const [[row]] = await getPool().query("SELECT COUNT(*) AS count FROM ?? WHERE item_id = ?", [table, testItemId]);
+    assert.equal(Number(row.count), 0, `Old item should be gone from ${table}`);
+  }
+  const newDetail = await fetch(`${baseURL}/api/latest-plan/train_item?itemid=${newPlan.itemid}&seqn=1`, { headers });
+  assert.equal(newDetail.status, 200);
+  assert.equal((await newDetail.json()).name, "俯卧撑");
+  console.log("HTTP health, authentication, write, latest/recent queries and document replacement are working");
 } finally {
-  if (testItemId) await getPool().execute("DELETE FROM training_plans WHERE item_id = ?", [testItemId]);
+  if (testIds.length) await getPool().query("DELETE FROM training_plans WHERE item_id IN (?)", [testIds]);
   await closeDatabase();
 }

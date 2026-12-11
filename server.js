@@ -10,6 +10,7 @@ import {
   selectTrainingItem,
 } from "./src/database.js";
 import { writeTrainingData } from "./src/training-plan-service.js";
+import { formatImportFailure, formatImportReply } from "./src/feishu-import-message.js";
 
 const port = Number(process.env.PORT || 3000);
 const appId = process.env.FEISHU_APP_ID;
@@ -240,22 +241,20 @@ async function readDocument(documentId) {
   return String(result.data?.content || "").trim();
 }
 
-function compactSummary(content) {
-  const normalized = content.replace(/[#*_>`]/g, "").replace(/\n{3,}/g, "\n\n").trim();
-  return normalized.length > 900 ? `${normalized.slice(0, 900)}…` : normalized;
-}
-
 async function reply(messageId, text) {
-  await client.im.v1.message.reply({
+  const result = await client.im.v1.message.reply({
     path: { message_id: messageId },
     data: { msg_type: "text", content: JSON.stringify({ text }) },
   });
+  if (result?.code) throw new Error("Feishu reply failed, code " + result.code);
 }
 
 const dispatcher = new Lark.EventDispatcher({}).register({
   "im.message.receive_v1": async (data) => {
     const message = data?.message;
     if (!message) return;
+    let stage = "message";
+    let feedback;
     try {
       const rawMessage = message.content || "{}";
       const text = message.message_type === "text" ? (JSON.parse(rawMessage).text || "") : rawMessage;
@@ -265,23 +264,29 @@ const dispatcher = new Lark.EventDispatcher({}).register({
         return;
       }
 
-      await reply(message.message_id, "已识别到训练文档，正在读取并分析训练项目…");
+      await reply(message.message_id, "已识别到训练文档，正在读取并分析训练项目…")
+        .catch(error => console.error("Motion Note progress reply failed", error.message));
+      stage = "document";
       const documentId = await resolveDocumentId(reference);
       const rawContent = await readDocument(documentId);
-      const plan = await writeTrainingData({
-        rawContent,
-        sourceURL: reference.sourceURL,
-        documentType: reference.type,
-        documentToken: reference.token,
-      });
-      await reply(
-        message.message_id,
-        `训练计划已分析并写入数据库，共识别 ${plan.pre_workout.length} 项运动前准备、${plan.items.length} 个主训练动作、${plan.post_workout_stretches.length} 项运动后拉伸和 ${plan.protective_gear.length} 种护具。App 里点“同步最新私教课”即可导入。\n\n${compactSummary(rawContent)}`,
-      );
+      if (!rawContent) {
+        feedback = formatImportFailure("empty");
+      } else {
+        stage = "database";
+        const plan = await writeTrainingData({
+          rawContent,
+          sourceURL: reference.sourceURL,
+          documentType: reference.type,
+          documentToken: reference.token,
+        });
+        feedback = formatImportReply(plan);
+      }
     } catch (error) {
       console.error("Motion Note document import failed", error);
-      await reply(message.message_id, "我识别到了文档链接，但暂时无法读取、分析或写入数据库。请检查文档权限和 MySQL 配置。 ");
+      feedback = formatImportFailure(stage === "database" && error instanceof TypeError ? "data" : stage);
     }
+    await reply(message.message_id, feedback)
+      .catch(error => console.error("Motion Note result reply failed", error.message));
   },
 });
 
